@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "desktop": {
+      "command": "script-gui",
+      "args": [],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

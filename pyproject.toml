@@ -1,0 +1,29 @@
+[project]
+name = "script-gui"
+version = "0.3.0"
+description = "DPI-aware Windows desktop GUI MCP server with UIA, Set-of-Mark overlays, Unicode input, window snapping, and built-in OCR."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "comtypes>=1.5.0",
+    "mcp>=2.3.0",
+    "mss>=10.2.0",
+    "pillow>=13.0.0",
+    "psutil>=7.2.2",
+    "pyautogui>=0.9.54",
+    "pyperclip>=1.11.0",
+    "pywin32>=312",
+    "pywinauto>=0.6.9",
+]
+
+[project.scripts]
+script-gui = "script_gui:main"
+
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
