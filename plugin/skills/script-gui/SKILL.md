@@ -6,30 +6,25 @@ description: >-
   automate native Windows desktop applications outside the built-in browser.
 ---
 
-# Script GUI Workflow (`script-gui` v0.3.0)
+# Script GUI Fast Playbook (`script-gui` v0.4.0)
 
-Operate in **`visual` mode by default** while minimizing LLM round-trips so execution
-feels responsive and clearly visible step by step.
+Operate visually and save tokens/round-trips by preferring 1-call batches, selector actions, and compact observations.
 
-## 1. Minimize Round-Trips (1-Batch Launches, Snapping & Focus)
-1. Call `list_windows` (with `include_minimized=True`, or `include_untitled=True` for borderless widgets) to see open windows and monitor DPI layout.
-2. If the target app is already open, call `manage_window(action="focus", hwnd=...)` or use `focus_window` inside `desktop_act`. Use `manage_window(action="snap", snap_position="left"|"right"|"center"|...)` to arrange windows cleanly on the monitor work area.
-3. To launch an app visibly through Start/Search in **one single `desktop_act` call**, batch:
-   `open_start` -> `sleep(0.5)` -> `type_text("app name")` -> `sleep(0.5)` -> `key_press("enter")` -> `wait_for(title_contains=...)`.
+## 1. Zero-Waste Launch & Window Targeting
+1. Use `ensure_window` inside `desktop_act` (or `manage_window(action="ensure", ...)`) with `process_name`, `title_contains`, and/or `app_path` to focus an existing window or launch + wait for it in **one call**.
+2. For Start-menu-only apps (e.g. Store/UWP), batch: `open_start` → `sleep(0.4)` → `type_text("app name", press_enter=True)` → `wait_for(title_contains=...)`.
+3. Use `manage_window(action="snap", snap_position="left"|"right"|..., monitor=0|"next")` to place windows cleanly.
 
-## 2. Fast UI Observation (`observe_ui`)
-- Keep `compact=True` (default) so elements, `[ref]` IDs, patterns, and live states (`(checked)`, `(selected)`, `(expanded)`) stay inline as 1-line summaries.
-- Keep `include_screenshot=None` (auto) by default: it skips screenshots automatically when UIA controls exist and attaches a Set-of-Mark screenshot automatically when UIA finds 0 controls (e.g. games/canvas/Electron apps).
-- **Important Coordinate Rule**: All tool coordinates (`list_windows`, `observe_ui`, `ocr_screen`, `desktop_act`) use **physical screen pixels**. If a screenshot was resized down (`max_image_width`), check `screenshot.image_scale` before mapping visual image coordinates to screen clicks.
-- For canvas/Electron/game windows with 0 UIA elements, use `ocr_screen(hwnd=..., language="en-US" | "ar-SA", search_text=...)` OR act directly in `desktop_act` via `click_text` / `wait_for(ocr_text=...)`.
+## 2. Act Without Redundant `observe_ui` Calls
+- When you already know a control label or ID, pass selectors directly in `desktop_act`:
+  `{"type":"click","name":"Save","control_type":"Button"}` or `{"type":"type_text","automation_id":"SearchBox","text":"query","press_enter":true}`.
+- Use `observe_after="compact"` (or `"ocr"`) on `desktop_act` to receive the updated UI state in the same response and skip an extra `observe_ui` turn.
+- Keep `compact=True` (default) on `list_windows`, `observe_ui`, and `ocr_screen`. Keep `include_screenshot=None` (auto) so images only attach when UIA has 0 controls.
 
-## 3. Execute Step-by-Step Actions (`desktop_act`)
-- Keep `pace="visual"` (the default: smooth `220ms` cursor glide, `70ms` hover, `18ms` char typing, `220ms` step delay). Use `pace="fast"` only when requested.
-- Prefer `[ref]` IDs (`click(ref=12)`, `uia_invoke(ref=5)`, `uia_toggle(ref=8, state="on")`, `uia_scroll(ref=15)`, `type_text(ref=3, text="...")`) and `click_text(text="...", title_contains="...")` for canvas/OCR targets.
-- Pass `secret=True` on `type_text` when entering passwords or tokens so audit logs mask the text.
-- Use `wait_for` (`title_contains`, `element_name`, or `ocr_text`) instead of fixed `sleep` whenever waiting for UI readiness.
+## 3. Continuous Blue Cursor, User Takeover & Controls
+- On multi-step desktop workflows, call `manage_window(action="cursor_on")` (or pass `keep_cursor_active=True`) at the start so the **blue AI cursor** stays active continuously while you inspect, think, and act; finish with `keep_cursor_active=False` or `manage_window(action="cursor_off")` so it returns to normal right when done.
+- Keep defaults `pace="visual"`, `visual_cursor=True`, and `pause_on_user_click=True`: if the user clicks Left Click (takes a break), the cursor immediately restores to normal and execution pauses until 5s of mouse idle.
+- Use `uia_toggle(state="on"|"off")`, `uia_set_value(value=...)` for sliders/spinners, `uia_scroll(direction="down"|"up")` for scrollable containers, and `secret=True` on passwords.
+- Use `wait_for` (`title_contains`, `element_name`, `element_state`, `ocr_text`, `visual_stable_ms`) instead of fixed `sleep`.
 
-## 4. Verify & Respect Safety Guardrails
-- Re-run `observe_ui(include_screenshot=False)` after a batch when UIA state checks suffice.
-- Keep Antigravity self-protection enabled (`allow_protected_windows=False`) unless explicitly instructed otherwise.
-- Review or filter recent calls anytime with `get_action_log(action_filter=..., status_filter=...)`.
+For advanced parameters, OCR/popup flags, and batch schemas, read [tool-recipes.md](./references/tool-recipes.md).

@@ -7,7 +7,9 @@ import ctypes
 from ctypes import wintypes
 import io
 from pathlib import Path
+import threading
 from typing import Iterable
+import zlib
 
 import mss
 from PIL import Image, ImageDraw, ImageFont
@@ -19,6 +21,8 @@ init_dpi_awareness()
 
 PW_RENDERFULLCONTENT = 2
 DIB_RGB_COLORS = 0
+
+_THREAD_LOCAL = threading.local()
 
 _PALETTE = [
     (220, 38, 38),    # red
@@ -48,6 +52,14 @@ class BITMAPINFOHEADER(ctypes.Structure):
     ]
 
 
+def _get_mss_instance() -> mss.MSS:
+    sct = getattr(_THREAD_LOCAL, "mss_instance", None)
+    if sct is None:
+        sct = mss.MSS()
+        _THREAD_LOCAL.mss_instance = sct
+    return sct
+
+
 def _capture_with_mss(rect: Rect) -> Image.Image:
     monitor = {
         "left": rect.left,
@@ -55,9 +67,26 @@ def _capture_with_mss(rect: Rect) -> Image.Image:
         "width": rect.width,
         "height": rect.height,
     }
-    with mss.MSS() as sct:
+    try:
+        sct = _get_mss_instance()
         shot = sct.grab(monitor)
         return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    except Exception:
+        try:
+            old = getattr(_THREAD_LOCAL, "mss_instance", None)
+            if old is not None:
+                old.close()
+        except Exception:
+            pass
+        _THREAD_LOCAL.mss_instance = mss.MSS()
+        shot = _THREAD_LOCAL.mss_instance.grab(monitor)
+        return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+
+def compute_frame_signature(image: Image.Image) -> int:
+    """Compute a fast perceptual pixel signature for frame-diff and visual stability checks."""
+    thumb = image.convert("L").resize((96, 96), Image.Resampling.NEAREST)
+    return int(zlib.adler32(thumb.tobytes()))
 
 
 def _crop_to_target(full_img: Image.Image, cap_rect: Rect, target: Rect) -> Image.Image:
@@ -108,10 +137,10 @@ def _capture_with_printwindow(hwnd: int, rect: Rect) -> Image.Image:
         bmi = BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bmi.biWidth = w
-        bmi.biHeight = -h  # top-down DIB
+        bmi.biHeight = -h
         bmi.biPlanes = 1
         bmi.biBitCount = 32
-        bmi.biCompression = 0  # BI_RGB
+        bmi.biCompression = 0
 
         buf = (ctypes.c_ubyte * (w * h * 4))()
         lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), DIB_RGB_COLORS)
@@ -124,7 +153,6 @@ def _capture_with_printwindow(hwnd: int, rect: Rect) -> Image.Image:
         gdi32.DeleteDC(mem_dc)
         user32.ReleaseDC(wintypes.HWND(hwnd), hwnd_dc)
 
-    # Align PrintWindow output (which starts at GetWindowRect) to DWM extended frame `rect`.
     return _crop_to_target(full_img, cap_rect, rect)
 
 
@@ -164,6 +192,31 @@ def _load_badge_font(size: int = 13) -> ImageFont.FreeTypeFont | ImageFont.Image
     return ImageFont.load_default()
 
 
+def resolve_region_rect(
+    base_rect: Rect,
+    region: list[int] | tuple[int, int, int, int] | None = None,
+    region_relative: bool = False,
+) -> Rect:
+    """Resolve an optional [left, top, right, bottom] capture crop inside `base_rect`."""
+    if region is None:
+        return base_rect
+    if len(region) != 4:
+        raise ValueError("region must be a 4-element [left, top, right, bottom] rectangle.")
+    x1, y1, x2, y2 = (int(v) for v in region)
+    if region_relative:
+        x1 += base_rect.left
+        y1 += base_rect.top
+        x2 += base_rect.left
+        y2 += base_rect.top
+    req = Rect(x1, y1, x2, y2)
+    if not req.is_valid:
+        raise ValueError(f"Invalid region rectangle {region!r}.")
+    clipped = req.intersect(base_rect)
+    if clipped is None:
+        raise ValueError(f"Region {req.to_dict()} does not intersect target bounds {base_rect.to_dict()}.")
+    return clipped
+
+
 def annotate_som(
     image: Image.Image,
     capture_origin: Rect,
@@ -174,6 +227,7 @@ def annotate_som(
     draw = ImageDraw.Draw(annotated)
     font = _load_badge_font(13)
     placed_labels: list[Rect] = []
+    drawn_boxes: set[tuple[int, int, int, int]] = set()
 
     for elem in elements:
         rel_left = elem.rect.left - capture_origin.left
@@ -184,8 +238,12 @@ def annotate_som(
         clamped = Rect(rel_left, rel_top, rel_right, rel_bottom).clamp_to(
             Rect(0, 0, annotated.width, annotated.height)
         )
-        if not clamped.is_valid:
+        if not clamped.is_valid or clamped.width < 2 or clamped.height < 2:
             continue
+        box_key = (clamped.left, clamped.top, clamped.right, clamped.bottom)
+        if box_key in drawn_boxes:
+            continue
+        drawn_boxes.add(box_key)
 
         color = _PALETTE[(elem.ref_id - 1) % len(_PALETTE)]
         draw.rectangle(
@@ -206,7 +264,6 @@ def annotate_som(
         ly = max(0, clamped.top - bh if clamped.top >= bh else clamped.top)
         label_rect = Rect(lx, ly, lx + bw, ly + bh)
 
-        # Nudge slightly if overlapping previously placed labels (up to 4 passes).
         for _ in range(4):
             collided = next((p for p in placed_labels if label_rect.intersect(p) is not None), None)
             if collided is None:

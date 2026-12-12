@@ -95,6 +95,24 @@ class WindowInfo:
             "is_foreground": self.is_foreground,
         }
 
+    def to_compact_line(self) -> str:
+        """Return a token-compact 1-line summary of this window."""
+        flags: list[str] = []
+        if self.is_foreground:
+            flags.append("fg")
+        if self.is_minimized:
+            flags.append("min")
+        elif self.is_maximized:
+            flags.append("max")
+        state = ",".join(flags) if flags else "vis"
+        clean_title = " ".join(self.title.split())
+        if len(clean_title) > 70:
+            clean_title = clean_title[:67] + "..."
+        return (
+            f"hwnd={self.hwnd} | {self.process_name or '?'} | {state} | "
+            f"[{self.rect.left},{self.rect.top},{self.rect.right},{self.rect.bottom}] | {clean_title!r}"
+        )
+
 
 @dataclass(slots=True)
 class UIElementRef:
@@ -188,3 +206,39 @@ class RefSnapshot:
             "capture_rect": asdict(self.capture_rect),
             "element_count": len(self.elements),
         }
+
+    def diff_against(self, previous: RefSnapshot | None) -> dict[str, list[str]]:
+        """Compute concise added/removed/changed lines compared to an earlier snapshot."""
+        if previous is None:
+            return {"added": [], "removed": [], "changed": []}
+
+        def _sig(el: UIElementRef) -> tuple[str, str, str, int]:
+            return (el.control_type, el.name, el.automation_id, el.hwnd)
+
+        prev_by_sig: dict[tuple[str, str, str, int], UIElementRef] = {}
+        for el in previous.elements.values():
+            prev_by_sig.setdefault(_sig(el), el)
+
+        cur_by_sig: dict[tuple[str, str, str, int], UIElementRef] = {}
+        added: list[str] = []
+        changed: list[str] = []
+
+        for el in self.elements.values():
+            sig = _sig(el)
+            cur_by_sig.setdefault(sig, el)
+            old = prev_by_sig.get(sig)
+            if old is None:
+                added.append(el.to_compact_line())
+            elif (
+                old.states != el.states
+                or old.value_preview != el.value_preview
+                or old.is_enabled != el.is_enabled
+            ):
+                changed.append(el.to_compact_line())
+
+        removed = [
+            el.to_compact_line()
+            for sig, el in prev_by_sig.items()
+            if sig not in cur_by_sig
+        ]
+        return {"added": added[:25], "removed": removed[:25], "changed": changed[:25]}

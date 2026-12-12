@@ -160,8 +160,8 @@ def test_mcp_tool_batch_and_guardrails(monkeypatch: pytest.MonkeyPatch) -> None:
     assert parsed["executed"] == 3
     assert all(r["ok"] for r in parsed["results"])
     assert recorded == [
-        ("click", (300, 250, 220, 70)),
-        ("type", ("مرحبا Script", 18)),
+        ("click", (300, 250, 450, 120)),
+        ("type", ("مرحبا Script", 22)),
         ("keys", "ctrl+s"),
     ]
 

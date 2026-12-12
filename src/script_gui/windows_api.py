@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 import ctypes
 from ctypes import wintypes
 import math
@@ -10,14 +12,46 @@ import shutil
 import struct
 import subprocess
 import time
-from typing import Any
+from typing import Any, Callable, Iterator
 
 import psutil
 import pyperclip
+try:
+    import win32clipboard
+except ImportError:  # pragma: no cover
+    win32clipboard = None  # type: ignore[assignment]
 
-from .dpi import get_monitor_for_rect, init_dpi_awareness
+from .dpi import get_monitor_for_rect, get_monitors_info, init_dpi_awareness
 from .guardrails import GuardrailsConfig, check_failsafe, is_protected_window
 from .models import Rect, WindowInfo
+from .user_takeover import GLOBAL_TAKEOVER_GUARD, SCRIPT_GUI_EXTRA_INFO
+
+_RESUME_IDLE_SECONDS: contextvars.ContextVar[float] = contextvars.ContextVar(
+    "script_gui_resume_idle_seconds", default=5.0
+)
+
+
+@contextmanager
+def resume_idle_scope(seconds: float) -> Iterator[None]:
+    """Bind the idle timeout used before resuming after user left-click takeover."""
+    token = _RESUME_IDLE_SECONDS.set(max(0.2, float(seconds)))
+    try:
+        yield
+    finally:
+        _RESUME_IDLE_SECONDS.reset(token)
+
+
+def _wait_if_user_paused(
+    config: GuardrailsConfig | None = None,
+    on_pause_enter: Callable[[], None] | None = None,
+) -> bool:
+    """Block cleanly while user took over via physical left-click until mouse is idle."""
+    return GLOBAL_TAKEOVER_GUARD.wait_if_paused(
+        resume_idle_seconds=_RESUME_IDLE_SECONDS.get(),
+        config=config,
+        on_pause_enter=on_pause_enter,
+    )
+
 
 init_dpi_awareness()
 
@@ -110,6 +144,35 @@ VK_MAP: dict[str, int] = {
     "f10": 0x79,
     "f11": 0x7A,
     "f12": 0x7B,
+    "f13": 0x7C,
+    "f14": 0x7D,
+    "f15": 0x7E,
+    "f16": 0x7F,
+    "f17": 0x80,
+    "f18": 0x81,
+    "f19": 0x82,
+    "f20": 0x83,
+    "f21": 0x84,
+    "f22": 0x85,
+    "f23": 0x86,
+    "f24": 0x87,
+    "numpad0": 0x60,
+    "numpad1": 0x61,
+    "numpad2": 0x62,
+    "numpad3": 0x63,
+    "numpad4": 0x64,
+    "numpad5": 0x65,
+    "numpad6": 0x66,
+    "numpad7": 0x67,
+    "numpad8": 0x68,
+    "numpad9": 0x69,
+    "volume_mute": 0xAD,
+    "volume_down": 0xAE,
+    "volume_up": 0xAF,
+    "media_next": 0xB0,
+    "media_prev": 0xB1,
+    "media_stop": 0xB2,
+    "media_play_pause": 0xB3,
     "numlock": 0x90,
     "scrolllock": 0x91,
     "lshift": 0xA0,
@@ -118,6 +181,8 @@ VK_MAP: dict[str, int] = {
     "rctrl": 0xA3,
     "lalt": 0xA4,
     "ralt": 0xA5,
+    ";": 0xBA,
+    "semicolon": 0xBA,
     "plus": 0xBB,
     "=": 0xBB,
     ",": 0xBC,
@@ -387,30 +452,44 @@ def focus_window(
     allow_protected_windows: bool = False,
     config: GuardrailsConfig | None = None,
 ) -> WindowInfo:
-    """Bring target window to the foreground, restoring it if minimized."""
+    """Bring target window to the foreground, restoring it if minimized and verifying focus."""
     info = resolve_window(hwnd=hwnd)
     assert_window_allowed(info, allow_protected_windows=allow_protected_windows, config=config)
 
     if user32.IsIconic(wintypes.HWND(hwnd)):
         user32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
 
-    fg = int(user32.GetForegroundWindow())
-    if fg == hwnd:
+    if int(user32.GetForegroundWindow()) == hwnd:
         return resolve_window(hwnd=hwnd)
 
-    cur_tid = kernel32.GetCurrentThreadId()
-    fg_tid = user32.GetWindowThreadProcessId(wintypes.HWND(fg), None) if fg else 0
-    attached = False
-    try:
-        if fg_tid and fg_tid != cur_tid:
-            attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
-        user32.BringWindowToTop(wintypes.HWND(hwnd))
-        user32.SetForegroundWindow(wintypes.HWND(hwnd))
-    finally:
-        if attached:
-            user32.AttachThreadInput(fg_tid, cur_tid, False)
+    def _try_foreground() -> bool:
+        fg = int(user32.GetForegroundWindow())
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(wintypes.HWND(fg), None) if fg else 0
+        attached = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+            user32.BringWindowToTop(wintypes.HWND(hwnd))
+            user32.SetForegroundWindow(wintypes.HWND(hwnd))
+        finally:
+            if attached:
+                user32.AttachThreadInput(fg_tid, cur_tid, False)
+        for _ in range(4):
+            if int(user32.GetForegroundWindow()) == hwnd:
+                return True
+            time.sleep(0.02)
+        return int(user32.GetForegroundWindow()) == hwnd
 
-    time.sleep(0.08)
+    if not _try_foreground():
+        try:
+            _send_inputs([_vk_input(0x12, key_up=False), _vk_input(0x12, key_up=True)])
+            if hasattr(user32, "SwitchToThisWindow"):
+                user32.SwitchToThisWindow(wintypes.HWND(hwnd), True)
+            _try_foreground()
+        except Exception:
+            pass
+
     return resolve_window(hwnd=hwnd)
 
 
@@ -470,32 +549,144 @@ def _compute_snap_rect(work: Rect, snap_position: str, current: Rect) -> Rect:
     )
 
 
+def _resolve_snap_monitor(current_rect: Rect, monitor: int | str | None = None) -> dict[str, Any]:
+    """Select target monitor dict for snap by current rect, index, 'primary', or 'next'/'prev'."""
+    if monitor is None:
+        return get_monitor_for_rect(current_rect)
+
+    monitors = get_monitors_info()
+    if not monitors:
+        return get_monitor_for_rect(current_rect)
+
+    if isinstance(monitor, str):
+        key = monitor.strip().lower()
+        if key == "primary":
+            return next((m for m in monitors if m.get("primary")), monitors[0])
+        if key in {"next", "prev", "previous"}:
+            cur_mon = get_monitor_for_rect(current_rect)
+            cur_dev = cur_mon.get("device")
+            cur_idx = next((i for i, m in enumerate(monitors) if m.get("device") == cur_dev), 0)
+            step = 1 if key == "next" else -1
+            return monitors[(cur_idx + step) % len(monitors)]
+        try:
+            idx = int(key)
+        except ValueError as exc:
+            raise ValueError(
+                f"Unsupported monitor selector {monitor!r}. Use index (0, 1...), 'primary', 'next', or 'prev'."
+            ) from exc
+    else:
+        idx = int(monitor)
+
+    if idx < 0 or idx >= len(monitors):
+        raise ValueError(f"Monitor index {idx} out of range (0..{len(monitors) - 1}).")
+    return monitors[idx]
+
+
+def _launch_executable(app_path: str, args: list[str] | None = None) -> dict[str, Any]:
+    resolved = shutil.which(app_path) or app_path
+    resolved_path = Path(resolved)
+    launch_cwd = str(resolved_path.parent) if resolved_path.is_file() else None
+    proc = subprocess.Popen([resolved, *(args or [])], cwd=launch_cwd, shell=False)
+    return {"pid": proc.pid, "app_path": resolved, "cwd": launch_cwd}
+
+
 def manage_window(
     action: str,
     hwnd: int | None = None,
     title_contains: str | None = None,
+    process_name: str | None = None,
     x: int | None = None,
     y: int | None = None,
     width: int | None = None,
     height: int | None = None,
     snap_position: str | None = None,
+    monitor: int | str | None = None,
     app_path: str | None = None,
     args: list[str] | None = None,
+    wait_timeout_seconds: float = 8.0,
     allow_protected_windows: bool = False,
     config: GuardrailsConfig | None = None,
 ) -> dict[str, Any]:
-    """Perform a lifecycle or layout action on a window or launch an app."""
+    """Perform a lifecycle or layout action on a window or launch/ensure an app."""
     act = action.strip().lower()
     if act == "launch":
         if not app_path:
             raise ValueError("app_path is required when action='launch'.")
-        resolved = shutil.which(app_path) or app_path
-        resolved_path = Path(resolved)
-        launch_cwd = str(resolved_path.parent) if resolved_path.is_file() else None
-        proc = subprocess.Popen([resolved, *(args or [])], cwd=launch_cwd, shell=False)
-        return {"action": "launch", "pid": proc.pid, "app_path": resolved, "cwd": launch_cwd}
+        launched = _launch_executable(app_path, args=args)
+        return {"action": "launch", **launched}
 
-    win = resolve_window(hwnd=hwnd, title_contains=title_contains)
+    if act == "ensure":
+        if not any([hwnd is not None, title_contains, process_name, app_path]):
+            raise ValueError("action='ensure' requires title_contains, process_name, hwnd, or app_path.")
+        infer_proc = process_name
+        if not infer_proc and not title_contains and app_path:
+            stem = Path(app_path).name
+            infer_proc = stem if stem.lower().endswith(".exe") else f"{stem}.exe"
+
+        try:
+            existing = resolve_window(
+                hwnd=hwnd,
+                title_contains=title_contains,
+                process_name=infer_proc,
+            )
+            focused = focus_window(
+                existing.hwnd,
+                allow_protected_windows=allow_protected_windows,
+                config=config,
+            )
+            return {
+                "action": "ensure",
+                "status": "focused_existing",
+                "focused_verified": focused.is_foreground,
+                "window": focused.to_dict(),
+            }
+        except Exception:
+            if not app_path:
+                raise
+
+        launched = _launch_executable(app_path, args=args)
+        deadline = time.monotonic() + max(0.5, min(float(wait_timeout_seconds), 30.0))
+        while time.monotonic() < deadline:
+            candidates = list_windows(include_minimized=True, include_untitled=False)
+            for cand in candidates:
+                if cand.pid == launched["pid"]:
+                    focused = focus_window(
+                        cand.hwnd,
+                        allow_protected_windows=allow_protected_windows,
+                        config=config,
+                    )
+                    return {
+                        "action": "ensure",
+                        "status": "launched_and_focused",
+                        "focused_verified": focused.is_foreground,
+                        "window": focused.to_dict(),
+                        **launched,
+                    }
+            if title_contains or infer_proc:
+                try:
+                    found = resolve_window(title_contains=title_contains, process_name=infer_proc)
+                    focused = focus_window(
+                        found.hwnd,
+                        allow_protected_windows=allow_protected_windows,
+                        config=config,
+                    )
+                    return {
+                        "action": "ensure",
+                        "status": "launched_and_focused",
+                        "focused_verified": focused.is_foreground,
+                        "window": focused.to_dict(),
+                        **launched,
+                    }
+                except Exception:
+                    pass
+            time.sleep(0.15)
+        return {
+            "action": "ensure",
+            "status": "launched_pending_window",
+            **launched,
+        }
+
+    win = resolve_window(hwnd=hwnd, title_contains=title_contains, process_name=process_name)
     assert_window_allowed(win, allow_protected_windows=allow_protected_windows, config=config)
     h = wintypes.HWND(win.hwnd)
 
@@ -503,7 +694,14 @@ def manage_window(
         focused = focus_window(
             win.hwnd, allow_protected_windows=allow_protected_windows, config=config
         )
-        return {"action": "focus", "window": focused.to_dict()}
+        res: dict[str, Any] = {
+            "action": "focus",
+            "focused_verified": focused.is_foreground,
+            "window": focused.to_dict(),
+        }
+        if not focused.is_foreground:
+            res["warning"] = "Window did not report foreground status (may be elevated/UAC or locked by OS)."
+        return res
     if act == "minimize":
         user32.ShowWindow(h, SW_SHOWMINIMIZED)
         return {"action": "minimize", "hwnd": win.hwnd}
@@ -531,7 +729,7 @@ def manage_window(
             raise ValueError("snap_position is required when action='snap'.")
         if user32.IsZoomed(h) or user32.IsIconic(h):
             user32.ShowWindow(h, SW_RESTORE)
-        mon = get_monitor_for_rect(win.rect)
+        mon = _resolve_snap_monitor(win.rect, monitor=monitor)
         wa = mon["work_area"]
         work_rect = Rect(wa["left"], wa["top"], wa["right"], wa["bottom"])
         target_rect = _compute_snap_rect(work_rect, snap_position, win.rect)
@@ -542,12 +740,13 @@ def manage_window(
         return {
             "action": "snap",
             "snap_position": snap_position,
+            "monitor": mon.get("device", ""),
             "window": resolve_window(hwnd=win.hwnd).to_dict(),
         }
 
     raise ValueError(
         f"Unsupported window action {action!r}. Expected one of: "
-        "focus, minimize, maximize, restore, close, move_resize, snap, launch."
+        "focus, minimize, maximize, restore, close, move_resize, snap, launch, ensure."
     )
 
 
@@ -573,7 +772,7 @@ def _send_abs_mouse_move(x: int, y: int) -> None:
                 mouseData=0,
                 dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 time=0,
-                dwExtraInfo=0,
+                dwExtraInfo=SCRIPT_GUI_EXTRA_INFO,
             )
         ),
     )
@@ -583,6 +782,7 @@ def _send_abs_mouse_move(x: int, y: int) -> None:
 def move_mouse(x: int, y: int, duration_ms: int = 0) -> None:
     """Move cursor to physical pixel (x, y), smoothly easing when duration_ms > 0."""
     check_failsafe()
+    _wait_if_user_paused()
     tx, ty = int(x), int(y)
     duration_ms = max(0, min(int(duration_ms), 3000))
     if duration_ms <= 0:
@@ -591,25 +791,31 @@ def move_mouse(x: int, y: int, duration_ms: int = 0) -> None:
 
     from .dpi import get_cursor_pos
 
-    sx, sy = get_cursor_pos()
-    dist = math.hypot(tx - sx, ty - sy)
-    if dist <= 3.0:
-        _send_abs_mouse_move(tx, ty)
-        return
+    while True:
+        sx, sy = get_cursor_pos()
+        dist = math.hypot(tx - sx, ty - sy)
+        if dist <= 3.0:
+            _send_abs_mouse_move(tx, ty)
+            return
 
-    steps = max(8, min(40, duration_ms // 12))
-    step_sleep = (duration_ms / 1000.0) / steps
-    for i in range(1, steps + 1):
-        check_failsafe()
-        t = i / steps
-        # Ease-out cubic for natural human deceleration onto the target.
-        eased = 1.0 - (1.0 - t) ** 3
-        ix = int(round(sx + (tx - sx) * eased))
-        iy = int(round(sy + (ty - sy) * eased))
-        _send_abs_mouse_move(ix, iy)
-        if i < steps:
-            time.sleep(step_sleep)
-    _send_abs_mouse_move(tx, ty)
+        steps = max(8, min(40, duration_ms // 12))
+        step_sleep = (duration_ms / 1000.0) / steps
+        interrupted = False
+        for i in range(1, steps + 1):
+            check_failsafe()
+            if _wait_if_user_paused():
+                interrupted = True
+                break
+            t = i / steps
+            eased = 1.0 - (1.0 - t) ** 3
+            ix = int(round(sx + (tx - sx) * eased))
+            iy = int(round(sy + (ty - sy) * eased))
+            _send_abs_mouse_move(ix, iy)
+            if i < steps:
+                time.sleep(step_sleep)
+        if not interrupted:
+            _send_abs_mouse_move(tx, ty)
+            return
 
 
 def click_mouse(
@@ -632,18 +838,31 @@ def click_mouse(
     if btn not in btn_flags:
         raise ValueError(f"Unsupported mouse button {button!r}.")
 
+    _wait_if_user_paused(config=config)
     assert_point_allowed(x, y, allow_protected_windows=allow_protected_windows, config=config)
     move_mouse(x, y, duration_ms=move_duration_ms)
     pause_s = max(0.02, min(int(hover_ms), 1500) / 1000.0) if hover_ms > 0 else 0.02
     time.sleep(pause_s)
+    if _wait_if_user_paused(config=config):
+        assert_point_allowed(x, y, allow_protected_windows=allow_protected_windows, config=config)
+        move_mouse(x, y, duration_ms=move_duration_ms)
 
     down_flag, up_flag = btn_flags[btn]
     for idx in range(max(1, clicks)):
         check_failsafe(config=config)
+        if _wait_if_user_paused(config=config):
+            assert_point_allowed(x, y, allow_protected_windows=allow_protected_windows, config=config)
+            move_mouse(x, y, duration_ms=move_duration_ms)
         _send_inputs(
             [
-                INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, down_flag, 0, 0))),
-                INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, up_flag, 0, 0))),
+                INPUT(
+                    type=INPUT_MOUSE,
+                    union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, down_flag, 0, SCRIPT_GUI_EXTRA_INFO)),
+                ),
+                INPUT(
+                    type=INPUT_MOUSE,
+                    union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, up_flag, 0, SCRIPT_GUI_EXTRA_INFO)),
+                ),
             ]
         )
         if idx + 1 < clicks:
@@ -661,29 +880,52 @@ def drag_mouse(
     allow_protected_windows: bool = False,
     config: GuardrailsConfig | None = None,
 ) -> None:
-    """Smoothly drag mouse from (x1, y1) to (x2, y2)."""
+    """Smoothly drag mouse from (x1, y1) to (x2, y2), yielding cleanly if interrupted."""
     btn = button.strip().lower()
     if btn not in {"left", "right"}:
         raise ValueError("Drag supports 'left' or 'right' button.")
     down_flag = MOUSEEVENTF_LEFTDOWN if btn == "left" else MOUSEEVENTF_RIGHTDOWN
     up_flag = MOUSEEVENTF_LEFTUP if btn == "left" else MOUSEEVENTF_RIGHTUP
 
-    assert_point_allowed(x1, y1, allow_protected_windows=allow_protected_windows, config=config)
-    assert_point_allowed(x2, y2, allow_protected_windows=allow_protected_windows, config=config)
+    def _release_button() -> None:
+        _send_inputs(
+            [INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, up_flag, 0, SCRIPT_GUI_EXTRA_INFO)))]
+        )
 
-    move_mouse(x1, y1, duration_ms=move_duration_ms)
-    time.sleep(0.08)
-    _send_inputs([INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, down_flag, 0, 0)))])
-    try:
-        steps = max(6, min(35, duration_ms // 15))
-        step_sleep = max(0.005, (duration_ms / 1000.0) / steps)
-        for i in range(1, steps + 1):
-            ix = int(round(x1 + ((x2 - x1) * i) / steps))
-            iy = int(round(y1 + ((y2 - y1) * i) / steps))
-            move_mouse(ix, iy, duration_ms=0)
-            time.sleep(step_sleep)
-    finally:
-        _send_inputs([INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, up_flag, 0, 0)))])
+    for _attempt in range(3):
+        _wait_if_user_paused(config=config)
+        assert_point_allowed(x1, y1, allow_protected_windows=allow_protected_windows, config=config)
+        assert_point_allowed(x2, y2, allow_protected_windows=allow_protected_windows, config=config)
+
+        move_mouse(x1, y1, duration_ms=move_duration_ms)
+        time.sleep(0.08)
+        if _wait_if_user_paused(config=config):
+            continue
+
+        _send_inputs(
+            [INPUT(type=INPUT_MOUSE, union=_INPUT_UNION(mi=MOUSEINPUT(0, 0, 0, down_flag, 0, SCRIPT_GUI_EXTRA_INFO)))]
+        )
+        button_released = False
+        restarted = False
+        try:
+            steps = max(6, min(35, duration_ms // 15))
+            step_sleep = max(0.005, (duration_ms / 1000.0) / steps)
+            for i in range(1, steps + 1):
+                if GLOBAL_TAKEOVER_GUARD.is_paused:
+                    _release_button()
+                    button_released = True
+                    _wait_if_user_paused(config=config)
+                    restarted = True
+                    break
+                ix = int(round(x1 + ((x2 - x1) * i) / steps))
+                iy = int(round(y1 + ((y2 - y1) * i) / steps))
+                move_mouse(ix, iy, duration_ms=0)
+                time.sleep(step_sleep)
+        finally:
+            if not button_released:
+                _release_button()
+        if not restarted:
+            return
 
 
 def scroll_mouse(
@@ -696,6 +938,7 @@ def scroll_mouse(
     config: GuardrailsConfig | None = None,
 ) -> None:
     """Scroll wheel at current or specified (x, y) coordinates."""
+    _wait_if_user_paused(config=config)
     if x is not None and y is not None:
         assert_point_allowed(x, y, allow_protected_windows=allow_protected_windows, config=config)
         move_mouse(x, y, duration_ms=move_duration_ms)
@@ -718,7 +961,7 @@ def scroll_mouse(
                         mouseData=ctypes.c_uint32(delta).value,
                         dwFlags=flag,
                         time=0,
-                        dwExtraInfo=0,
+                        dwExtraInfo=SCRIPT_GUI_EXTRA_INFO,
                     )
                 ),
             )
@@ -746,7 +989,7 @@ def _vk_input(vk: int, key_up: bool = False) -> INPUT:
         flags |= KEYEVENTF_EXTENDEDKEY
     return INPUT(
         type=INPUT_KEYBOARD,
-        union=_INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)),
+        union=_INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=SCRIPT_GUI_EXTRA_INFO)),
     )
 
 
@@ -757,6 +1000,7 @@ def press_keys(
 ) -> None:
     """Send a key press or chord (e.g. 'enter', 'ctrl+c', ['ctrl', 'shift', 's'])."""
     check_failsafe(config=config)
+    _wait_if_user_paused(config=config)
     if not allow_protected_windows:
         fg = int(user32.GetForegroundWindow())
         fg_info = get_window_info(fg, fg_hwnd=fg)
@@ -764,7 +1008,8 @@ def press_keys(
             assert_window_allowed(fg_info, allow_protected_windows=False, config=config)
 
     if isinstance(keys, str):
-        parts = [p.strip() for p in keys.split("+") if p.strip()]
+        stripped = keys.strip()
+        parts = ["plus"] if stripped == "+" else [p.strip() for p in stripped.split("+") if p.strip()]
     else:
         parts = [str(p).strip() for p in keys if str(p).strip()]
     if not parts:
@@ -795,7 +1040,7 @@ def _char_to_inputs(ch: str) -> list[INPUT]:
             INPUT(
                 type=INPUT_KEYBOARD,
                 union=_INPUT_UNION(
-                    ki=KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+                    ki=KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=SCRIPT_GUI_EXTRA_INFO)
                 ),
             )
         )
@@ -808,7 +1053,7 @@ def _char_to_inputs(ch: str) -> list[INPUT]:
                         wScan=code_unit,
                         dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                         time=0,
-                        dwExtraInfo=0,
+                        dwExtraInfo=SCRIPT_GUI_EXTRA_INFO,
                     )
                 ),
             )
@@ -829,6 +1074,7 @@ def _send_unicode_text(
         for idx, ch in enumerate(normalized):
             if idx % 5 == 0:
                 check_failsafe(config=config)
+            _wait_if_user_paused(config=config)
             _send_inputs(_char_to_inputs(ch))
             if idx + 1 < len(normalized):
                 time.sleep(delay_s)
@@ -837,12 +1083,84 @@ def _send_unicode_text(
     events: list[INPUT] = []
     for ch in normalized:
         events.extend(_char_to_inputs(ch))
-    # Chunk SendInput so huge strings do not overwhelm target message queue.
     chunk_size = 100
     for i in range(0, len(events), chunk_size):
+        _wait_if_user_paused(config=config)
         _send_inputs(events[i : i + chunk_size])
         if i + chunk_size < len(events):
             time.sleep(0.01)
+
+
+def _clipboard_has_non_text_files() -> bool:
+    """Return True if clipboard currently holds CF_HDROP file selection."""
+    if win32clipboard is None:
+        return False
+    try:
+        win32clipboard.OpenClipboard()
+        try:
+            return bool(win32clipboard.IsClipboardFormatAvailable(15))
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception:
+        return False
+
+
+def _snapshot_clipboard() -> list[tuple[int, bytes | str]] | None:
+    """Capture text/image byte formats from Windows clipboard without clobbering images."""
+    if win32clipboard is None:
+        return None
+    skip_handles = {2, 3, 9, 14, 15}
+    saved: list[tuple[int, bytes | str]] = []
+    total_bytes = 0
+    try:
+        win32clipboard.OpenClipboard()
+        try:
+            fmt = 0
+            while True:
+                fmt = win32clipboard.EnumClipboardFormats(fmt)
+                if not fmt:
+                    break
+                if fmt in skip_handles:
+                    continue
+                try:
+                    data = win32clipboard.GetClipboardData(fmt)
+                except Exception:
+                    continue
+                if isinstance(data, (bytes, str)):
+                    size = len(data)
+                    if total_bytes + size > 15 * 1024 * 1024:
+                        continue
+                    total_bytes += size
+                    saved.append((fmt, data))
+        finally:
+            win32clipboard.CloseClipboard()
+        return saved
+    except Exception:
+        return None
+
+
+def _restore_clipboard(snapshot: list[tuple[int, bytes | str]] | None, fallback_text: str | None) -> None:
+    """Restore previously snapshotted Windows clipboard contents."""
+    if snapshot and win32clipboard is not None:
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                win32clipboard.EmptyClipboard()
+                for fmt, data in snapshot:
+                    try:
+                        win32clipboard.SetClipboardData(fmt, data)
+                    except Exception:
+                        continue
+                return
+            finally:
+                win32clipboard.CloseClipboard()
+        except Exception:
+            pass
+    if fallback_text is not None:
+        try:
+            pyperclip.copy(fallback_text)
+        except Exception:
+            pass
 
 
 def type_text(
@@ -856,6 +1174,7 @@ def type_text(
 ) -> str:
     """Type Unicode text (Arabic/English/symbols) safely into foreground window."""
     check_failsafe(config=config)
+    _wait_if_user_paused(config=config)
     if not allow_protected_windows:
         fg = int(user32.GetForegroundWindow())
         fg_info = get_window_info(fg, fg_hwnd=fg)
@@ -870,28 +1189,29 @@ def type_text(
 
     chosen = mode.strip().lower()
     if chosen == "auto":
-        max_unicode = 120 if char_delay_ms > 0 else 200
-        chosen = "unicode" if len(text) <= max_unicode else "paste"
+        if _clipboard_has_non_text_files():
+            chosen = "unicode"
+        else:
+            max_unicode = 120 if char_delay_ms > 0 else 200
+            chosen = "unicode" if len(text) <= max_unicode else "paste"
 
     if chosen == "unicode":
         _send_unicode_text(text, char_delay_ms=char_delay_ms, config=config)
     elif chosen == "paste":
+        clip_snap = _snapshot_clipboard()
         prev: str | None = None
-        try:
-            prev = pyperclip.paste()
-        except Exception:
-            prev = None
+        if not clip_snap:
+            try:
+                prev = pyperclip.paste()
+            except Exception:
+                prev = None
         try:
             pyperclip.copy(text)
             time.sleep(0.02)
             press_keys(["ctrl", "v"], allow_protected_windows=allow_protected_windows, config=config)
-            time.sleep(0.06)
+            time.sleep(0.12)
         finally:
-            if prev is not None:
-                try:
-                    pyperclip.copy(prev)
-                except Exception:
-                    pass
+            _restore_clipboard(clip_snap, prev)
     else:
         raise ValueError(f"Unsupported typing mode {mode!r}. Use 'auto', 'unicode', or 'paste'.")
 

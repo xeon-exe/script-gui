@@ -1,11 +1,13 @@
 {
   "name": "script-gui",
   "displayName": "Script GUI",
-  "description": "DPI-aware Windows desktop GUI observation and control via UI Automation, Set-of-Mark overlays, Unicode input, window snapping, and persistent OCR.",
-  "version": "0.3.0",
+  "description": "High-speed DPI-aware Windows desktop GUI observation and control with CacheRequest UIA, blue agent cursor indicator, left-click user takeover, Set-of-Mark overlays, and multilingual OCR.",
+  "version": "0.4.0",
+  "author": "xeon-exe",
+  "license": "MIT",
   "suggestedPrompts": [
-    "List open Windows applications and focus one of them",
-    "Inspect the active window UI elements with Set-of-Mark labels",
-    "Read text and coordinates on screen using Windows OCR"
+    "Open or focus an app with ensure_window and complete a task visually",
+    "Inspect the active window UI elements or popups in compact mode",
+    "Read Arabic and English text on screen using Windows OCR"
   ]
 }
